@@ -330,6 +330,45 @@ func buildRows(ctx context.Context, deps common.Deps, cfg CompileConfig, nodes, 
 	return rows, nil
 }
 
+// chunkReadingOrder maps a source chunk id to its reading order. The upstream
+// chunker's chunk_order_int wins when present; otherwise the chunk's position in
+// the input stream is the order (the stream is already in document order).
+func chunkReadingOrder(chunks []common.Chunk) map[string]int64 {
+	order := make(map[string]int64, len(chunks))
+	for i, c := range chunks {
+		if c.ID == "" {
+			continue
+		}
+		if v, ok := common.MetaInt(c.Meta, "chunk_order_int"); ok {
+			order[c.ID] = v
+			continue
+		}
+		order[c.ID] = int64(i)
+	}
+	return order
+}
+
+// stampRowOrders attributes each row the reading order of its earliest source
+// chunk. Rows whose source chunks all failed to resolve keep no order and fall
+// back to emission order downstream.
+func stampRowOrders(rows []common.Product, order map[string]int64) {
+	for i := range rows {
+		best, found := int64(0), false
+		for _, id := range common.MetaStringSlice(rows[i].Meta, "source_chunk_ids") {
+			v, ok := order[id]
+			if !ok {
+				continue
+			}
+			if !found || v < best {
+				best, found = v, true
+			}
+		}
+		if found {
+			rows[i].Meta["chunk_order_int"] = best
+		}
+	}
+}
+
 func isSelfLoopRelation(payload map[string]any, sourceField, targetField string) bool {
 	from := relationEndpoint(payload, sourceField, sourceEndpointAliases...)
 	to := relationEndpoint(payload, targetField, targetEndpointAliases...)

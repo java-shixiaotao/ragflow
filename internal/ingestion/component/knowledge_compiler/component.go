@@ -481,6 +481,13 @@ func productsToChunkDocs(products []common.Product, language string) ([]schema.C
 				return nil, err
 			}
 		}
+		// chunk_order_int: reading order of the earliest source chunk. The nav
+		// builder sorts page_index rows by it so the compiled outline follows the
+		// document rather than the engine's row order.
+		if order, ok := common.MetaInt(p.Meta, "chunk_order_int"); ok {
+			v := int(order)
+			doc.ChunkOrderInt = &v
+		}
 		// compilation_template_ids: the resolved template ids that produced
 		// this row ( stamps one per row from the active template; the
 		// document-structure endpoint groups rows by this column).

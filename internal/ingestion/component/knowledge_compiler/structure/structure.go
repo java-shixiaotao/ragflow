@@ -146,6 +146,10 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	if cap := structureBatchCap(); cap > 0 {
 		batches = capBatchChunkCount(batches, cap)
 	}
+	// Reading order of the source chunks: stamped onto every row below so
+	// downstream consumers (nav builder, structure graph) can restore document
+	// order instead of relying on the engine's arbitrary row order.
+	chunkOrder := chunkReadingOrder(inputs.Chunks)
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: %d chunk(s) -> %d batch(es)", compileType, len(inputs.Chunks), len(batches)))
 	// Extraction and embedding are two phases (upstream): the pool workers only
@@ -236,6 +240,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		if err != nil {
 			return common.Outputs{}, err
 		}
+		stampRowOrders(rows, chunkOrder)
 		perBatch[i] = rows
 		rowCount += len(rows)
 		embedded++

@@ -176,3 +176,39 @@ func TestStructureEntityNavLine(t *testing.T) {
 		t.Errorf("malformed payload should yield empty line, got %q", got)
 	}
 }
+
+// TestNavInputFromProducts_SortsPageIndexLinesByReadingOrder verifies the
+// compiled outline follows the document: page_index lines are ordered by the
+// chunk_order_int stamped at compile time, and rows compiled before the ordinal
+// existed keep their emission order at the end instead of being interleaved.
+func TestNavInputFromProducts_SortsPageIndexLinesByReadingOrder(t *testing.T) {
+	entity := func(name string, order any) kccommon.Product {
+		meta := map[string]any{"kind": "entity"}
+		if order != nil {
+			meta["chunk_order_int"] = order
+		}
+		return kccommon.Product{
+			DocID: "d1", TenantID: "t1", Variant: kccommon.VariantStructure,
+			Kind:    "page_index",
+			Content: `{"name":"` + name + `","description":"` + name + `"}`,
+			Meta:    meta,
+		}
+	}
+	products := []kccommon.Product{
+		entity("三", int64(20)),
+		entity("旧一", nil),
+		entity("一", int64(0)),
+		entity("旧二", nil),
+		entity("二", 5),
+	}
+
+	got := navInputFromProducts("kb1", products)
+	if len(got) != 1 {
+		t.Fatalf("want 1 nav input, got %d", len(got))
+	}
+	lines := strings.Split(got[0].Summary, "\n")
+	want := []string{"一: 一", "二: 二", "三: 三", "旧一: 旧一", "旧二: 旧二"}
+	if !reflect.DeepEqual(lines, want) {
+		t.Fatalf("summary lines = %#v, want %#v", lines, want)
+	}
+}

@@ -118,6 +118,9 @@ var compiledSelectFields = []string{
 	"available_int",
 	"content_with_weight",
 	"source_chunk_ids", "source_doc_ids",
+	// chunk_order_int restores the row's document reading order (stamped at
+	// compile time from its earliest source chunk).
+	"chunk_order_int",
 	"name_kwd", "entity_type_kwd", "from_entity_kwd", "to_entity_kwd",
 	"slug_kwd",
 	"create_timestamp_flt", "create_time",
@@ -615,6 +618,11 @@ func productFromChunkMap(c map[string]interface{}, tenant string, expect kccommo
 	}
 	if v := kccommon.MetaStringSlice(c, "source_doc_ids"); len(v) > 0 {
 		meta["source_doc_ids"] = v
+	}
+	// Reading order written at compile time; absent on rows compiled before the
+	// ordinal was stamped, in which case callers fall back to emission order.
+	if v, ok := kccommon.MetaInt(c, "chunk_order_int"); ok {
+		meta["chunk_order_int"] = v
 	}
 
 	vec, _ := kccommon.VectorFromChunkMap(c, 0)

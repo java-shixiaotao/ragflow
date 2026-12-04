@@ -1555,11 +1555,16 @@ func productsForVariants(products []kccommon.Product, variants []string) []kccom
 // yields several tree/PageIndex products upserts once. NavService embeds the
 // summary itself when Embedd is empty, so the consumer needs no embedder.
 func navInputFromProducts(kb string, products []kccommon.Product) []nav.UpsertDocInput {
+	type navLine struct {
+		order int64
+		has   bool
+		text  string
+	}
 	type acc struct {
 		in             nav.UpsertDocInput
 		treeSummary    string
 		treeEmbedd     []float32
-		structureLines []string
+		structureLines []navLine
 	}
 	byDoc := make(map[string]*acc, len(products))
 	for i := range products {
@@ -1592,7 +1597,8 @@ func navInputFromProducts(kb string, products []kccommon.Product) []nav.UpsertDo
 				byDoc[p.DocID] = &acc{in: nav.UpsertDocInput{TenantID: p.TenantID, KbID: kb, DocID: p.DocID}}
 				a = byDoc[p.DocID]
 			}
-			a.structureLines = append(a.structureLines, line)
+			order, hasOrder := kccommon.MetaInt(p.Meta, "chunk_order_int")
+			a.structureLines = append(a.structureLines, navLine{order: order, has: hasOrder, text: line})
 		}
 	}
 	out := make([]nav.UpsertDocInput, 0, len(byDoc))
@@ -1605,8 +1611,25 @@ func navInputFromProducts(kb string, products []kccommon.Product) []nav.UpsertDo
 			a.in.Summary = a.treeSummary
 			a.in.Embedd = a.treeEmbedd
 		} else {
+			// Document order: rows stamped with chunk_order_int come first, in
+			// ascending reading order; rows compiled before the ordinal existed
+			// keep their emission order after them (stable sort).
+			sort.SliceStable(a.structureLines, func(i, j int) bool {
+				li, lj := a.structureLines[i], a.structureLines[j]
+				if li.has != lj.has {
+					return li.has
+				}
+				if !li.has {
+					return false
+				}
+				return li.order < lj.order
+			})
+			lines := make([]string, len(a.structureLines))
+			for i, l := range a.structureLines {
+				lines[i] = l.text
+			}
 			a.in.CompileKind = "page_index"
-			a.in.Summary = strings.Join(a.structureLines, "\n")
+			a.in.Summary = strings.Join(lines, "\n")
 		}
 		if strings.TrimSpace(a.in.Summary) == "" {
 			continue
