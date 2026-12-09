@@ -20,6 +20,7 @@ import {
 } from '@/components/auto-keywords-form-field';
 import { Collapse } from '@/components/collapse';
 import { LargeModelFormField } from '@/components/large-model-form-field';
+import { ModelTypeMap } from '@/components/model-tree-select';
 import { useSyncExternalFormErrors } from '@/components/pipeline-operator-tabs/use-sync-external-form-errors';
 import { RAGFlowFormItem } from '@/components/ragflow-form';
 import { SliderInputFormField } from '@/components/slider-input-form-field';
@@ -35,6 +36,10 @@ import {
   useExtractorResumeExclusive,
 } from '@/ee/pages/agent/form/extractor-resume-field';
 import { ModelResourceAccessUserIdContext } from '@/hooks/use-llm-request';
+import {
+  useRevalidateUnavailableValue,
+  useUnavailableModelFormSchema,
+} from '@/hooks/use-unavailable-value-validation';
 import { RAGFlowNodeType } from '@/interfaces/database/agent';
 import { MetadataType } from '@/pages/dataset/components/metedata/constant';
 import {
@@ -158,13 +163,22 @@ const ExtractorForm = ({
   onValuesChange,
   hideOutputs,
   externalErrors,
-}: INextOperatorForm) => {
+  fixedExtractionMode = false,
+}: INextOperatorForm & { fixedExtractionMode?: boolean }) => {
   const defaultValues = useNormalizedExtractorFormValues(node);
   const { t } = useTranslation();
 
+  // Flag a persisted llm_id that resolves to no usable model (deleted, or an
+  // inaccessible model group) once the model list has loaded. Mirrors the
+  // agent/compilation forms.
+  const { formSchema, modelsFetched } = useUnavailableModelFormSchema(
+    FormSchema,
+    { modelTypes: ModelTypeMap.llm_id },
+  );
+
   const form = useForm<ExtractorFormSchemaType>({
     defaultValues,
-    resolver: zodResolver(FormSchema),
+    resolver: zodResolver(formSchema),
     mode: 'onChange',
   });
 
@@ -176,6 +190,10 @@ const ExtractorForm = ({
 
   useWatchFormChange(node?.id, form);
   useFormChangeCallback(form, onValuesChange);
+
+  // A persisted value never fires onChange validation, so revalidate once the
+  // model list is ready to surface the error before submit.
+  useRevalidateUnavailableValue(form, modelsFetched, 'llm_id');
 
   const accessUserId = useContext(ModelResourceAccessUserIdContext);
 
@@ -215,6 +233,7 @@ const ExtractorForm = ({
     metadataEnabledRaw === true || metadataEnabledRaw === 1;
 
   useEffect(() => {
+    if (resumeExclusive) return;
     if (!form.getValues('keywords.system_prompt')) {
       form.setValue(
         'keywords.system_prompt',
@@ -230,7 +249,7 @@ const ExtractorForm = ({
     if (!form.getValues('summary.system_prompt')) {
       form.setValue('summary.system_prompt', t('flow.prompts.system.summary'));
     }
-  }, [form, t]);
+  }, [form, t, resumeExclusive]);
 
   const handleKeywordsSwitch = useCallback(
     (checked: boolean) => {
@@ -273,7 +292,10 @@ const ExtractorForm = ({
         <LargeModelFormField />
 
         <div className="space-y-4">
-          <ExtractorResumeField />
+          <ExtractorResumeField
+            fixed={fixedExtractionMode}
+            enabled={resumeExclusive}
+          />
 
           {!resumeExclusive && (
             <>
@@ -428,3 +450,10 @@ export default memo(ExtractorForm);
 
 export { FormSchema } from './schema';
 export type { ExtractorFormSchemaType } from './schema';
+
+// Enterprise-sync note: the `useUnavailableModelFormSchema` /
+// `useRevalidateUnavailableValue` wiring above is an addition on top of the
+// upstream OSS file, needed so an unavailable model-group reference surfaces
+// the red hint below this field (the field renders `NextLLMSelect`, which the
+// shared `ModelGroupTreeSelect` hint cannot reach). Keep this in mind when
+// syncing from upstream.

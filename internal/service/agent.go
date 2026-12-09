@@ -70,9 +70,8 @@ type webhookPayloadKey struct{}
 // have permission..." — the choice must stay at the HTTP layer where
 // each handler knows its own spec.
 //
-// Mirrors python: api/apps/restful_apis/agent_api.py:1570
-// (`UserCanvasService.get_by_id(agent_id)`), with the same IDOR guard
-// the chat handler uses.
+// The read uses the same IDOR guard the chat handler uses: a canvas owned
+// by another tenant is reported as not found.
 func (s *AgentService) LoadCanvasByID(ctx context.Context, canvasID string) (*entity.UserCanvas, error) {
 	return s.loadCanvasForUser(ctx, canvasID, permission.OperationRead)
 }
@@ -84,9 +83,6 @@ func (s *AgentService) LoadCanvasByID(ctx context.Context, canvasID string) (*en
 // The payload is intentionally passed via context value (rather than a new
 // RunAgent parameter) to keep the public RunAgent signature stable for
 // the existing chat tests.
-//
-// Mirrors python: api/apps/restful_apis/agent_api.py:2125
-// (`canvas.run(..., webhook_payload=clean_request)`).
 func (s *AgentService) RunAgentWithWebhook(
 	ctx context.Context, canvasID string, payload map[string]any,
 ) (<-chan canvas.RunEvent, error) {
@@ -566,12 +562,18 @@ type AgentCategoryFilter struct {
 	Count int64  `json:"count"`
 }
 
+type AgentPermissionFilter struct {
+	ID    string `json:"id"`
+	Count int64  `json:"count"`
+}
+
 // AgentFiltersResponse is the response body for
 // GET /api/v1/agents?type=filter.
 type AgentFiltersResponse struct {
 	Filter struct {
-		Owner          []AgentOwnerFilter    `json:"owner"`
-		CanvasCategory []AgentCategoryFilter `json:"canvas_category"`
+		Owner          []AgentOwnerFilter      `json:"owner"`
+		CanvasCategory []AgentCategoryFilter   `json:"canvas_category"`
+		Permission     []AgentPermissionFilter `json:"permission,omitempty"`
 	} `json:"filter"`
 	Total int64 `json:"total"`
 }
@@ -588,7 +590,9 @@ func (s *AgentService) ListAgentFilters(ctx context.Context, canvasCategory stri
 		return s.listCompilationGroupFilters(ctx)
 	}
 
-	canvasScope, err := permission.NewDatabaseChecker(dao.DB).QueryScope(ctx, permission.ScopeQuery{
+	cachedCtx := permission.WithRequestCache(ctx)
+	checker := permission.NewDatabaseChecker(dao.DB)
+	canvasScope, err := checker.QueryScope(cachedCtx, permission.ScopeQuery{
 		Kind:      permission.ResourceKindCanvas,
 		Operation: permission.OperationRead,
 	})
@@ -658,9 +662,41 @@ func (s *AgentService) ListAgentFilters(ctx context.Context, canvasCategory stri
 		total += o.Count
 	}
 
+	permissionFilters := make([]AgentPermissionFilter, 0)
+	if (canvasCategory == "agent_canvas" || canvasCategory == "dataflow_canvas") && permission.ResourcePermissionFilterEnabled() {
+		for _, option := range []struct {
+			id         string
+			permission int32
+		}{
+			{"read", permission.ResourcePermissionRead},
+			{"write", permission.ResourcePermissionWrite},
+			{"manage", permission.ResourcePermissionManage},
+			{"owner", permission.ResourcePermissionOwner},
+		} {
+			filterScope, err := checker.QueryScope(cachedCtx, permission.ScopeQuery{
+				Kind:             permission.ResourceKindCanvas,
+				Operation:        permission.OperationRead,
+				PermissionFilter: option.permission,
+			})
+			if err != nil {
+				return nil, common.CodeServerError, fmt.Errorf("failed to scope agent permissions: %w", err)
+			}
+			filterQuery := filterScope.Apply(dao.DB.WithContext(cachedCtx).Model(&entity.UserCanvas{})).
+				Where("user_canvas.canvas_category = ?", canvasCategory)
+			var count int64
+			if err := filterQuery.Count(&count).Error; err != nil {
+				return nil, common.CodeServerError, fmt.Errorf("failed to count agent permissions: %w", err)
+			}
+			if count > 0 {
+				permissionFilters = append(permissionFilters, AgentPermissionFilter{ID: option.id, Count: count})
+			}
+		}
+	}
+
 	resp := &AgentFiltersResponse{Total: total}
 	resp.Filter.Owner = ownerFilters
 	resp.Filter.CanvasCategory = categoryFilters
+	resp.Filter.Permission = permissionFilters
 	return resp, common.CodeSuccess, nil
 }
 
@@ -680,6 +716,7 @@ func (s *AgentService) listCompilationGroupFilters(ctx context.Context) (*AgentF
 	resp := &AgentFiltersResponse{Total: groupCount}
 	resp.Filter.Owner = []AgentOwnerFilter{}
 	resp.Filter.CanvasCategory = []AgentCategoryFilter{}
+	resp.Filter.Permission = []AgentPermissionFilter{}
 	if groupCount > 0 {
 		nickname, nerr := s.userDAO.GetNicknameByID(ctx, dao.DB, userID)
 		if nerr != nil {
@@ -722,12 +759,16 @@ func toAgentItem(c *dao.UserCanvasListItem) *AgentItem {
 
 // ListAgents returns agent canvases visible to the authenticated caller.
 // Mirrors Python agent_api.list_agents, then delegates to the DAO.
-func (s *AgentService) ListAgents(ctx context.Context, keywords string, page, pageSize int, terms []dao.OrderTerm, ownerIDs []string, canvasCategory, canvasType string, tags []string) (*ListAgentsResponse, common.ErrorCode, error) {
+func (s *AgentService) ListAgents(ctx context.Context, keywords string, page, pageSize int, terms []dao.OrderTerm, ownerIDs []string, canvasCategory, canvasType string, tags []string, permissionFilter int32) (*ListAgentsResponse, common.ErrorCode, error) {
 	userID := permission.UserIDFromContext(ctx)
+	if canvasCategory != "agent_canvas" && canvasCategory != "dataflow_canvas" {
+		permissionFilter = 0
+	}
 	checker := permission.NewDatabaseChecker(dao.DB)
 	canvasScope, err := checker.QueryScope(ctx, permission.ScopeQuery{
-		Kind:      permission.ResourceKindCanvas,
-		Operation: permission.OperationRead,
+		Kind:             permission.ResourceKindCanvas,
+		Operation:        permission.OperationRead,
+		PermissionFilter: permissionFilter,
 	})
 	if err != nil {
 		return nil, common.CodeServerError, fmt.Errorf("failed to scope accessible canvases: %w", err)
@@ -1456,9 +1497,8 @@ func agentSettingsChanged(canvas *entity.UserCanvas, patch map[string]interface{
 }
 
 // ResetAgent clears the per-run state of a canvas (history, retrieval,
-// memory, path) and zeroes every "sys.*" / "env.*" global, mirroring
-// the Python handler at api/apps/restful_apis/agent_api.py:992. The
-// reset transform is a pure DSL mutation; the persisted row in
+// memory, path) and zeroes every "sys.*" / "env.*" global. The reset
+// transform is a pure DSL mutation; the persisted row in
 // user_canvas.dsl is rewritten in place and the freshly reset DSL is
 // returned so the caller can render it back to the client without an
 // extra GET.
